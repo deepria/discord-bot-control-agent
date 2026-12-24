@@ -13,9 +13,11 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 import psutil
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from retained_telemetry import legacy_coverage, read_retained
 
@@ -76,6 +78,39 @@ class PolicyWrite(BaseModel):
 class BotControlRequest(BaseModel):
     actor_id: str
     request_id: UUID
+
+
+class StartupSettingWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected: UUID | None = None
+    changes: dict[str, str | bool | int | float | None] = Field(max_length=60)
+    credentials: dict[Literal["openai", "gemini", "openrouter"], SecretStr | None] = Field(default_factory=dict)
+    discard: bool = False
+    actor_id: str
+
+
+class ConsoleContentWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["instruction", "world_fact", "interpretation"]
+    action: Literal["add", "edit", "toggle"]
+    identifier: str = Field(max_length=64)
+    content: str = Field(default="", max_length=1800)
+    keywords: str = Field(default="", max_length=1220)
+    subjects: str = Field(default="", max_length=1220)
+    awareness: str = Field(default="unknown", max_length=30)
+    timeline: str = Field(default="", max_length=120)
+    enabled: bool = True
+    actor_id: str
+
+
+class StartupPreview(BaseModel):
+    text: str = Field(min_length=1, max_length=2000)
+    changes: dict[str, str | bool | None] = Field(max_length=10)
+    actor_id: str
+
+
+class StartupSettingApply(BotControlRequest):
+    revision: UUID
 
 
 class PresenceWrite(BaseModel):
@@ -606,6 +641,184 @@ def set_bot_presence(write: PresenceWrite, authorization: str | None = Header(de
     return JSONResponse(result, status_code=202 if pending else 200)
 
 
+@app.exception_handler(RequestValidationError)
+async def hide_settings_request_body(request, error):
+    if request.url.path == "/settings/startup":
+        return JSONResponse({"detail": "재시동 설정 입력값을 확인해 주세요."}, status_code=422)
+    return await request_validation_exception_handler(request, error)
+
+
+def bot_settings_call(module: Literal["startup_settings", "console_content"], action: str, **arguments) -> dict:
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, (
+        str(BOT_REPO / "src"), environment.get("PYTHONPATH"),
+    )))
+    try:
+        process = subprocess.run(
+            [BOT_PYTHON, "-c", f"from rio_bot.core.{module} import control_main; control_main()"],
+            input=json.dumps({"action": action, **arguments}),
+            capture_output=True, text=True, cwd=BOT_REPO, env=environment, timeout=10,
+        )
+        payload = json.loads(process.stdout)
+        if process.returncode or not isinstance(payload, dict):
+            raise ValueError("Invalid settings response")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="재시동 설정 서비스에 연결할 수 없습니다.") from exc
+    if payload.get("status_code") in (403, 409, 422) and isinstance(payload.get("detail"), str):
+        raise HTTPException(status_code=payload["status_code"], detail=payload["detail"][:300])
+    if not isinstance(payload.get("result"), dict):
+        raise HTTPException(status_code=503, detail="재시동 설정 응답을 확인할 수 없습니다.")
+    return payload["result"]
+
+
+def startup_settings_call(action: str, **arguments) -> dict:
+    return bot_settings_call("startup_settings", action, **arguments)
+
+
+@app.get("/settings/content/{kind}")
+def console_content(
+    kind: Literal["instruction", "world_fact", "interpretation"],
+    actor_id: str = Header(alias="X-Rio-Actor-Id"),
+    authorization: str | None = Header(default=None),
+):
+    verify_token(authorization)
+    require_console_admin(actor_id)
+    return bot_settings_call("console_content", "list", kind=kind)
+
+
+@app.put("/settings/content")
+def edit_console_content(write: ConsoleContentWrite, authorization: str | None = Header(default=None)):
+    verify_token(authorization)
+    require_console_admin(write.actor_id)
+    result = bot_settings_call(
+        "console_content", write.action, **write.model_dump(exclude={"action", "actor_id"}),
+    )
+    append_operation({
+        "operation_id": str(uuid4()), "kind": f"settings.{write.kind}.{write.action}",
+        "actor_kind": "console", "actor_id": write.actor_id, "request_id": str(uuid4()),
+        "requested_at": utc_now(), "completed_at": utc_now(), "result": "success",
+        "post_check": "healthy", "service_state": "unknown", "error": None,
+    })
+    return result
+
+
+def wait_startup_settings(request_id: str, pending: str) -> bool:
+    while True:
+        operation = startup_settings_call("status")["operation"]
+        if operation is None or operation["request_id"] != request_id:
+            return False
+        if operation["state"] != pending:
+            return operation["state"] in {"applied", "recovered"}
+        if time.time() >= operation["deadline"]:
+            return False
+        time.sleep(2)
+
+
+def restart_for_settings() -> bool:
+    try:
+        result = subprocess.run(
+            ["systemctl", "restart", SERVICE], capture_output=True, text=True, timeout=90,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
+def recover_startup_settings(request_id: str):
+    if startup_settings_call("fail", request_id=request_id)["recover"]:
+        if not restart_for_settings() or not wait_startup_settings(request_id, "recovering"):
+            startup_settings_call("recovery_failed", request_id=request_id)
+
+
+def apply_startup_settings(request_id: str, actor_id: str):
+    requested_at = utc_now()
+    try:
+        applied = restart_for_settings() and wait_startup_settings(request_id, "applying")
+        if not applied:
+            recover_startup_settings(request_id)
+    except HTTPException:
+        applied = False
+    append_operation({
+        "operation_id": str(uuid4()), "kind": "bot.restart",
+        "actor_kind": "console", "actor_id": actor_id, "request_id": request_id,
+        "requested_at": requested_at, "completed_at": utc_now(),
+        "result": "success" if applied else "failure",
+        "post_check": "healthy" if applied else "failed",
+        "service_state": "active" if applied else "unknown",
+        "error": None if applied else "The requested settings revision did not connect to Discord.",
+    })
+
+
+@app.get("/settings/catalog")
+def settings_catalog(
+    actor_id: str = Header(alias="X-Rio-Actor-Id"), authorization: str | None = Header(default=None),
+):
+    verify_token(authorization)
+    require_console_admin(actor_id)
+    return startup_settings_call("catalog", actor_id=actor_id)
+
+
+@app.post("/settings/startup/preview")
+def preview_startup_settings(write: StartupPreview, authorization: str | None = Header(default=None)):
+    verify_token(authorization)
+    require_console_admin(write.actor_id)
+    return startup_settings_call("preview", text=write.text, changes=write.changes)
+
+
+@app.get("/settings/startup")
+def startup_settings(
+    background: BackgroundTasks, actor_id: str = Header(alias="X-Rio-Actor-Id"),
+    authorization: str | None = Header(default=None),
+):
+    verify_token(authorization)
+    require_console_admin(actor_id)
+    snapshot = startup_settings_call("snapshot", actor_id=actor_id)
+    operation = snapshot.get("operation")
+    if operation and operation["state"] in {"applying", "recovering"} and time.time() >= operation["deadline"]:
+        if operation["state"] == "applying":
+            background.add_task(recover_startup_settings, operation["request_id"])
+        else:
+            background.add_task(startup_settings_call, "recovery_failed", request_id=operation["request_id"])
+    return snapshot
+
+
+@app.put("/settings/startup")
+def save_startup_settings(
+    write: StartupSettingWrite, authorization: str | None = Header(default=None),
+):
+    verify_token(authorization)
+    require_console_admin(write.actor_id)
+    result = startup_settings_call(
+        "save", changes=write.changes, expected=write.expected.hex if write.expected else None,
+        actor_id=write.actor_id, discard=write.discard,
+        credentials={provider: value.get_secret_value() if value else None
+                     for provider, value in write.credentials.items()},
+    )
+    append_operation({
+        "operation_id": str(uuid4()), "kind": "settings.startup.discard" if write.discard else "settings.startup.save",
+        "revision": result.get("saved_revision"),
+        "targets": sorted(write.changes.keys()) + [f"{provider}_credential" for provider in sorted(write.credentials)],
+        "actor_kind": "console", "actor_id": write.actor_id, "request_id": str(uuid4()),
+        "requested_at": utc_now(), "completed_at": utc_now(), "result": "success",
+        "post_check": "healthy", "service_state": "unknown", "error": None,
+    })
+    return result
+
+
+@app.post("/settings/startup/apply", status_code=202)
+def activate_startup_settings(
+    write: StartupSettingApply, background: BackgroundTasks,
+    authorization: str | None = Header(default=None),
+):
+    verify_token(authorization)
+    require_console_admin(write.actor_id)
+    request_id = str(write.request_id)
+    result = startup_settings_call("begin", revision=write.revision.hex, request_id=request_id, actor_id=write.actor_id)
+    if result["started"]:
+        background.add_task(apply_startup_settings, request_id, write.actor_id)
+    return result["snapshot"]
+
+
 def read_runtime_settings() -> dict:
     """Ask the bot package for a read-only, display-safe settings snapshot."""
     script = (
@@ -801,11 +1014,20 @@ def discord_console_role(user_id: str) -> str:
     """Resolve a Discord identity against the Bot's current admin configuration."""
     if not user_id.isdigit() or len(user_id) > 30:
         raise HTTPException(status_code=400, detail="Invalid Discord identity")
-    script = (
-        "import json; "
-        "from rio_bot.core.config import Settings; "
-        "print(json.dumps({'bot_admin_ids': [str(item) for item in Settings.load().bot_admin_ids]}))"
-    )
+    script = """
+import json
+from importlib.util import find_spec
+from pathlib import Path
+from rio_bot.core.config import Settings
+
+settings = Settings.load()
+if find_spec("rio_bot.core.startup_settings") and Path(settings.db_path).is_file():
+    from rio_bot.core.startup_settings import StartupSettings
+    ids = StartupSettings(settings).admin_ids()
+else:
+    ids = settings.bot_admin_ids
+print(json.dumps({"bot_admin_ids": [str(item) for item in ids]}))
+"""
     environment = os.environ.copy()
     source_root = str(BOT_REPO / "src")
     existing_pythonpath = environment.get("PYTHONPATH", "")
